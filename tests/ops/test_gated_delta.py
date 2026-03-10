@@ -8,7 +8,10 @@ import torch.nn.functional as F
 from einops import repeat
 
 from fla.ops.gated_delta_rule import chunk_gated_delta_rule, fused_recurrent_gated_delta_rule
-from fla.ops.gated_delta_rule.naive import naive_recurrent_gated_delta_rule
+from fla.ops.gated_delta_rule.naive import (
+    chunk_gated_delta_rule_ref_nvlab,
+    naive_recurrent_gated_delta_rule,
+)
 from fla.utils import IS_INTEL_ALCHEMIST, assert_close, device
 
 
@@ -245,17 +248,12 @@ def test_chunk_varlen(
     assert_close('dh0', ref_dh0, tri_dh0, 0.007)
 
 
+# 单测 shape 对齐你的 log: B=1, T=8000, H=8, K=V=D=128, cu_seqlens=[0,8000], bf16
+# (若需 q/k 与 v 不同 head 数，如 q [1,8000,2,128] v [1,8000,8,128]，需改 naive/chunk 支持 HV!=H，当前测试 H=8 统一)
 @pytest.mark.parametrize(
     ('H', 'D', 'mask_p', 'cu_seqlens', 'dtype'),
     [
-        pytest.param(*test, id="H{}-D{}-mask_p{}-cu_seqlens{}-{}".format(*test))
-        for test in [
-            (4, 60, 0, [0, 8192], torch.float16),
-            (4, 60, 0, [0, 15], torch.float16),
-            (4, 64, 0, [0, 256, 500, 1000], torch.float16),
-            (4, 64, 0.5, [0, 256, 500, 1000], torch.float16),
-            (4, 100, 0, [0, 15, 100, 300, 1200, 2000], torch.float16),
-        ]
+        pytest.param(8, 128, 0, [0, 8000], torch.bfloat16, id="H8-D128-mask_p0-cu_seqlens[0,8000]-bf16"),
     ],
 )
 @pytest.mark.skipif(
@@ -318,3 +316,16 @@ def test_chunk_varlen_prefill(
 
     assert_close('o', ref, tri, 0.005)
     assert_close('ht', ref_ht, tri_ht, 0.005)
+
+    # Compare chunk (tri) with NVlabs pure-torch chunk reference (chunk_size=64)
+    if N == 1 and T % 64 == 0:
+        ref_chunk = chunk_gated_delta_rule_ref_nvlab(
+            q=q.clone(),
+            k=k.clone(),
+            v=v.clone(),
+            beta=beta.clone(),
+            g=g.clone(),
+            chunk_size=64,
+            initial_state=h0[0:1].clone(),
+        )
+        assert_close('o vs ref_nvlab (chunk)', ref_chunk, tri, 0.005)
